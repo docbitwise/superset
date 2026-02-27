@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 from datetime import datetime
 from typing import Any, Callable, TYPE_CHECKING
@@ -31,6 +32,10 @@ from superset import is_feature_enabled, security_manager
 from superset.async_events.async_query_manager import AsyncQueryTokenException
 from superset.charts.api import ChartRestApi
 from superset.charts.client_processing import apply_client_processing
+from superset.charts.data.dashboard_filter_context import (
+    apply_dashboard_filters_to_form_data,
+    get_dashboard_native_filter_extra_form_data,
+)
 from superset.charts.data.query_context_cache_loader import QueryContextCacheLoader
 from superset.charts.schemas import ChartDataQueryContextSchema
 from superset.commands.chart.data.create_async_job_command import (
@@ -49,7 +54,7 @@ from superset.connectors.sqla.models import BaseDatasource
 from superset.constants import CACHE_DISABLED_TIMEOUT
 from superset.daos.exceptions import DatasourceNotFound
 from superset.exceptions import QueryObjectValidationError
-from superset.extensions import event_logger
+from superset.extensions import db, event_logger
 from superset.models.sql_lab import Query
 from superset.utils import json
 from superset.utils.core import (
@@ -113,6 +118,15 @@ class ChartDataRestApi(ChartRestApi):
             description: Should the queries be forced to load from the source
             schema:
                 type: boolean
+          - in: query
+            name: filters_dashboard_id
+            description: >-
+              Optional dashboard ID. When provided, dashboard default filters
+              (native filters scoped to this chart) are applied to the chart's
+              query context so the compiled SQL matches dashboard rendering.
+              Chart must belong to the specified dashboard.
+            schema:
+              type: integer
           responses:
             200:
               description: Query result
@@ -148,6 +162,44 @@ class ChartDataRestApi(ChartRestApi):
                     "Chart has no query context saved. Please save the chart again."
                 )
             )
+
+        # Optional dashboard context: apply dashboard default filters to get
+        # SQL parity with dashboard rendering (must not mutate stored config).
+        filters_dashboard_id_arg = request.args.get("filters_dashboard_id", type=int)
+        if filters_dashboard_id_arg is not None:
+            from superset.models.dashboard import Dashboard
+
+            dashboard = (
+                db.session.query(Dashboard)
+                .filter_by(id=filters_dashboard_id_arg)
+                .one_or_none()
+            )
+            if not dashboard:
+                return self.response_404(
+                    message=_("Dashboard not found or access denied.")
+                )
+            if not security_manager.can_access_dashboard(dashboard):
+                return self.response_403(
+                    message=_("Access denied to dashboard.")
+                )
+            slice_ids = [s.id for s in dashboard.slices]
+            if pk not in slice_ids:
+                return self.response_400(
+                    message=_(
+                        "Chart does not belong to the specified dashboard."
+                    )
+                )
+            extra_form_data = get_dashboard_native_filter_extra_form_data(
+                filters_dashboard_id_arg, pk
+            )
+            if extra_form_data:
+                effective_body = copy.deepcopy(json_body)
+                form_data_for_merge = effective_body.get("form_data") or {}
+                effective_body["form_data"] = form_data_for_merge
+                apply_dashboard_filters_to_form_data(
+                    form_data_for_merge, extra_form_data
+                )
+                json_body = effective_body
 
         # override saved query context
         json_body["result_format"] = request.args.get(
